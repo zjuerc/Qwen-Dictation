@@ -1,0 +1,9 @@
+.venv-*/
+.cache/
+models/
+runtime/
+glossary.json
+__pycache__/
+*.pyc
+
+glossary.legacy.json
