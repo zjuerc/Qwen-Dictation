@@ -23,6 +23,8 @@ from learning import Transcript, replacements
 ROOT = Path(__file__).resolve().parent
 MAX_SECONDS = 30 * 60
 MODEL_NAMES = {"asr": "Qwen3-ASR", "clean": "Qwen3.5 Cleanup"}
+MODELS_INITIALIZING = "Initializing AI models…"
+MODEL_CHECK_FAILED = "Model checks failed. See the details above."
 
 
 class DictationWindow(QMainWindow):
@@ -46,6 +48,10 @@ class DictationWindow(QMainWindow):
         self.device_id = None
         self.process = None
         self.model_workers = {}
+        self.keep_models_on_gpu = True
+        self.gpu_memory_note = ""
+        self.offloading_workers = set()
+        self.residency_retry = None
         self.cpu_models = set()
         self.model_errors = {}
         self.model_fallbacks = {}
@@ -77,7 +83,7 @@ class DictationWindow(QMainWindow):
             editor.textChanged.connect(self.learning_timer.start)
             editor.textChanged.connect(self.update_controls)
         self.elapsed = QLabel()
-        self.status = QLabel("Ready")
+        self.status = QLabel(MODELS_INITIALIZING)
         self.status.setWordWrap(True)
         self.model_status = QLabel()
         self.model_status.setTextFormat(Qt.TextFormat.PlainText)
@@ -371,6 +377,8 @@ class DictationWindow(QMainWindow):
         process.model_key = key
         process.buffer = bytearray()
         process.pending_request = b""
+        process.request = None
+        process.resident = False
         process.loaded = False
         process.checking = False
         process.ready = False
@@ -406,6 +414,7 @@ class DictationWindow(QMainWindow):
     def preload_models(self):
         if self.closing:
             return
+        self.status.setText(MODELS_INITIALIZING)
         for task in self.model_errors:
             self.cpu_models.discard(task)
             self.model_fallbacks.pop(task, None)
@@ -418,19 +427,23 @@ class DictationWindow(QMainWindow):
         self.update_controls()
 
     def models_ready(self):
-        return not self.model_errors and all(
+        return self.residency_retry is None and not self.model_errors and all(
             (worker := self.model_workers.get((task, task in self.cpu_models))) is not None and worker.ready
             for task in MODEL_NAMES
         )
 
     def update_model_status(self):
+        all_ready = self.models_ready()
         lines = []
         for task, label in MODEL_NAMES.items():
             process = self.model_workers.get((task, task in self.cpu_models))
             if task in self.model_errors:
                 description = self.model_errors[task]
             elif process is not None and process.ready:
-                description = "Ready on GPU" if process.device == "cuda:0" else "Ready on CPU"
+                device = "GPU" if process.device == "cuda:0" else "CPU"
+                description = f"Ready on {device}" if all_ready else f"Check passed on {device}"
+                if process.resident:
+                    description += " (kept in VRAM)"
             elif process is not None and process.checking:
                 description = "Running startup check…"
             else:
@@ -438,18 +451,27 @@ class DictationWindow(QMainWindow):
             if task in self.model_fallbacks and task not in self.model_errors:
                 description += f" ({self.model_fallbacks[task][:400]})"
             lines.append(f"{label} — {description}")
+        if self.gpu_memory_note:
+            lines.append(self.gpu_memory_note)
         text = "\n".join(lines)
         if self.model_status.text() != text:
             self.model_status.setText(text)
+        if self.status.text() in (MODELS_INITIALIZING, MODEL_CHECK_FAILED, "Ready"):
+            if self.model_errors:
+                self.status.setText(MODEL_CHECK_FAILED)
+            elif all_ready:
+                self.status.setText("Ready")
+            else:
+                self.status.setText(MODELS_INITIALIZING)
 
     def check_next_loaded_model(self):
-        if self.closing or self.process or any(worker.checking for worker in self.model_workers.values()):
+        if (self.closing or self.process or self.residency_retry
+                or any(worker.checking for worker in self.model_workers.values())):
             return
         for process in self.model_workers.values():
             if process.loaded and not process.ready:
                 process.checking = True
-                process.pending_request = b'{"check":true}\n'
-                self.send_model_request(process)
+                self.queue_model_request(process, {"check": True, "resident": self.keep_models_on_gpu})
                 self.update_controls()
                 return
 
@@ -457,6 +479,34 @@ class DictationWindow(QMainWindow):
         if process.pending_request:
             process.write(process.pending_request)
             process.pending_request = b""
+
+    def queue_model_request(self, process, request):
+        process.request = request
+        process.pending_request = (json.dumps(request) + "\n").encode("utf-8")
+        if process.state() == QProcess.ProcessState.Running:
+            self.send_model_request(process)
+
+    def recover_gpu_memory(self, process, reason):
+        self.keep_models_on_gpu = False
+        self.gpu_memory_note = "GPU memory limit reached. Using one GPU model at a time."
+        request = {**process.request, "resident": False}
+        self.residency_retry = (process, request)
+        self.status.setText(f"Releasing GPU memory before retrying. {reason[:280]}")
+        self.offloading_workers = {worker for worker in self.model_workers.values() if worker.resident}
+        for worker in self.offloading_workers:
+            worker.check_timer.start()
+            self.queue_model_request(worker, {"offload": True})
+        self.resume_after_offload()
+
+    def resume_after_offload(self):
+        if self.closing or self.offloading_workers or self.residency_retry is None:
+            return
+        process, request = self.residency_retry
+        self.residency_retry = None
+        if self.model_workers.get(process.model_key) is process:
+            self.status.setText(MODELS_INITIALIZING if request.get("check") else "Retrying with one GPU model at a time…")
+            self.queue_model_request(process, request)
+        self.update_controls()
 
     def run_worker(self, task, source, message, *, force_cpu=False):
         if self.process:
@@ -487,10 +537,9 @@ class DictationWindow(QMainWindow):
         self.progress.setRange(0, 0)
         self.progress.show()
         self.update_controls()
-        request = {"source": str(source), "terms": self.worker_hints or []}
-        process.pending_request = (json.dumps(request) + "\n").encode("utf-8")
-        if process.state() == QProcess.ProcessState.Running:
-            self.send_model_request(process)
+        self.queue_model_request(process, {
+            "source": str(source), "terms": self.worker_hints or [], "resident": self.keep_models_on_gpu,
+        })
 
     def read_worker(self, process):
         process.buffer.extend(bytes(process.readAllStandardOutput()))
@@ -501,6 +550,14 @@ class DictationWindow(QMainWindow):
                 continue
             event = json.loads(line.removeprefix(b"QWEN_EVENT "))
             task = process.model_key[0]
+            if "resident" in event:
+                process.resident = event["resident"]
+            if event.get("offloaded"):
+                process.check_timer.stop()
+                self.offloading_workers.discard(process)
+                self.resume_after_offload()
+            if "resident_oom" in event and not self.closing:
+                self.recover_gpu_memory(process, event["resident_oom"])
             if event.get("loaded"):
                 process.loaded = True
                 process.device = event["device"]
@@ -574,6 +631,9 @@ class DictationWindow(QMainWindow):
         process.deleteLater()
         if self.closing:
             return
+        self.offloading_workers.discard(process)
+        if self.residency_retry and self.residency_retry[0] is process:
+            self.residency_retry = None
         if self.process is process:
             self.worker_error = self.worker_error or process.startup_error
             if not (self.worker_retry_cpu or self.worker_gpu_attempt):
@@ -594,6 +654,7 @@ class DictationWindow(QMainWindow):
                 self.model_errors[task] = f"Model check failed. {detail[:450]}"
             self.update_controls()
             QTimer.singleShot(0, self.check_next_loaded_model)
+        self.resume_after_offload()
 
     def complete_worker(self, *, failed, exit_code=None, allow_retry=False):
         self.process = None

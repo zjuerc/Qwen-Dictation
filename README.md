@@ -44,7 +44,7 @@ CPU processing works with the default dependencies. To reuse CUDA-enabled PyTorc
 .\setup-gpu.ps1
 ```
 
-The app looks for CUDA PyTorch in each worker environment and in the Python installation that created it. The second command checks CUDA for both workers. If GPU startup or processing fails, the app reports the issue and can fall back to CPU.
+The app looks for CUDA PyTorch in each worker environment and in the Python installation that created it. The second command checks CUDA for both workers. With CUDA available, the app attempts to keep both models in GPU memory at startup. If it runs out of VRAM, it switches to using one GPU model at a time and retries the interrupted step. Other GPU errors can trigger CPU fallback.
 
 ## Use the app
 

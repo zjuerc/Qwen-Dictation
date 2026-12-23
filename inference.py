@@ -319,44 +319,80 @@ def serve(task, *, force_cpu):
     if not use_gpu and not force_cpu:
         report(fallback="The NVIDIA CUDA runtime is unavailable.")
     report(loaded=True, device=device)
+    resident = False
+
+    def place_weights(target):
+        weights.to(target)
+        if task == "asr":
+            loaded.device = torch.device(target)
+
     for line in sys.stdin:
         if not line.strip():
             continue
         checking = False
+        keep_on_gpu = False
         try:
             request = json.loads(line)
+            if request.get("offload"):
+                if resident:
+                    place_weights("cpu")
+                    torch.cuda.empty_cache()
+                    resident = False
+                report(offloaded=True, resident=False)
+                continue
             checking = request.get("check") is True
+            keep_on_gpu = use_gpu and request.get("resident") is True
             if use_gpu:
-                report(status="Moving the model to the GPU…")
                 torch.cuda.reset_peak_memory_stats()
-                weights.to(device)
-                if task == "asr":
-                    loaded.device = torch.device(device)
+                if not resident:
+                    report(status="Moving the model to the GPU…")
+                    place_weights(device)
+                    resident = True
             if checking:
                 check_loaded_model(task, loaded, device)
             else:
                 result = operation(Path(request["source"]), device, dtype, request.get("terms", ()), loaded)
             if use_gpu:
                 peak_vram = torch.cuda.max_memory_reserved()
-                weights.to("cpu")
-                if task == "asr":
-                    loaded.device = torch.device("cpu")
+                if not keep_on_gpu:
+                    place_weights("cpu")
+                    resident = False
                 torch.cuda.empty_cache()
             if checking:
-                report(ready=True, device=device)
+                report(ready=True, device=device, resident=resident)
             elif use_gpu:
-                report(result=result, device=device, peak_vram_bytes=peak_vram)
+                report(result=result, device=device, peak_vram_bytes=peak_vram, resident=resident)
             else:
                 report(result=result, device=device)
+            continue
         except Exception as error:
-            if use_gpu:
+            message = str(error).lower()
+            if keep_on_gpu and (
+                isinstance(error, torch.cuda.OutOfMemoryError)
+                or "out of memory" in message
+                or "status_alloc_failed" in message
+            ):
+                memory_error = str(error)
+            elif use_gpu:
                 # Exit so the CPU retry starts only after this CUDA context is gone.
                 report(fallback=f"NVIDIA GPU processing failed. {error}", retry_cpu=True)
                 return
-            if checking:
+            elif checking:
                 report(error=str(error))
                 return
-            report(error=str(error), request_finished=True)
+            else:
+                report(error=str(error), request_finished=True)
+                continue
+        # Free tensors after the exception traceback is released, including a partial GPU transfer.
+        try:
+            gc.collect()
+            place_weights("cpu")
+            resident = False
+            torch.cuda.empty_cache()
+        except Exception as error:
+            report(fallback=f"NVIDIA GPU recovery failed. {error}", retry_cpu=True)
+            return
+        report(resident_oom=memory_error, resident=False)
 
 
 def main():
