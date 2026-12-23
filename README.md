@@ -61,6 +61,12 @@ Open the **Qwen Dictation** desktop shortcut, or run this command from the repos
 
 Open **Glossary** to edit vocabulary and corrections or import and export them as JSON. The personal glossary is saved locally as `glossary.json` and is ignored by Git, along with model weights, caches, and generated Python environments. Run setup in each fresh checkout to create that checkout's environments and shortcut.
 
+## Edit the cleanup prompt
+
+Edit `cleanup_prompt.json` in the app folder with a UTF-8 text editor. Each field is a JSON array with one quoted string per line. The `default` field applies to all transcripts. Passages containing Chinese also use `mandarin_intro` and `mandarin_punctuation`. The app uses `glossary_instructions` when a passage matches glossary corrections, and `model_check` for the short startup check.
+
+Save the file and restart the app to apply your edits. If the app reports a problem with the file during startup, fix it and select **Retry Model Checks**.
+
 ## Moving the project
 
 The scripts locate files relative to the checkout. Python virtual environments and desktop shortcuts contain locations specific to the computer that created them, so create fresh ones with setup after cloning or moving the project. You can copy both complete model folders and your glossary to the new checkout.
